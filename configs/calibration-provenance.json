@@ -1,0 +1,37 @@
+{
+  "status": "experimental; not all validation requests within 10 percent",
+  "source_gamma": "outputs/boundary-calibration-20261103/cost_model.candidate.yaml",
+  "source_kappa_h0": "outputs/boundary-calibration-20261103/analysis.json:kappa_points",
+  "source_kappa_history": "outputs/history-grid-20261103/analysis.json:samples; median by (L,H), not independent validation",
+  "kappa_points": 19,
+  "unmeasured_kappa": "None => layer completion fallback; no extrapolation across H",
+  "unrefitted": [
+    "bandwidth_bytes_per_second",
+    "launch_seconds",
+    "history_coeff"
+  ],
+  "backup": "/home/user/qwen-pd-serving/outputs/parameters-before-20261110-161330",
+  "h0_ge800_validation": {
+    "old_gamma": {
+      "n": 33,
+      "mape": 2.8498234192022815,
+      "p95": 7.828743988956728,
+      "maximum": 11.983480583600215,
+      "within10": 32
+    },
+    "gamma": {
+      "n": 33,
+      "mape": 1.8394063957436033,
+      "p95": 5.4164661561809195,
+      "maximum": 9.773237488281804,
+      "within10": 33
+    },
+    "kappa": {
+      "n": 33,
+      "mape": 3.225881925474695,
+      "p95": 9.7069496917564,
+      "maximum": 11.14357326682387,
+      "within10": 31
+    }
+  }
+}

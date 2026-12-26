@@ -1,0 +1,19 @@
+model:
+  name: /mnt/nfs0/model/Qwen2.5-7B-Instruct
+  revision: a09a35458c702b33eeacc393d103063234e8bc28
+  dtype: bfloat16
+  trust_remote_code: false
+  d_model: 3584
+  d_ff: 18944
+  num_layers: 28
+  num_kv_heads: 4
+  head_dim: 128
+clusters:
+  # 仅用于模拟入口，不决定真实服务的 GPU/TP。
+  p:
+    gpu_count: 2
+    gpus_per_worker: 1
+    tensor_parallel_size: 1
+  d:
+    gpu_count: 2
+    tensor_parallel_size: 1

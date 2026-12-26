@@ -1,0 +1,38 @@
+# 两台服务器使用同一份配置。当前硬件角色：P=2 x RTX A6000，D=2 x RTX A5000。
+# 使用前 nvidia-smi 确认设备仍空闲；调度平台每副本申请一张卡并使用 platform 模式。
+tensor_parallel_size: 1
+block_size: 16
+max_model_len: 4096
+max_output_tokens: 128
+timeout_seconds: 300
+gpu_memory_utilization: 0.85
+# 每个 D 副本独立拥有此历史预算；不是 vLLM 的总 KV 分配大小。
+history_max_tokens: 4096
+p_endpoints:
+  - url: http://192.0.2.4:60001
+    gpu_ids: [2]
+  - url: http://192.0.2.4:60002
+    gpu_ids: [3]
+d_endpoints:
+  - url: http://192.0.2.5:60000
+    gpu_ids: [1]
+  - url: http://192.0.2.5:60001
+    gpu_ids: [2]
+store_url: http://192.0.2.5:60010
+token_file: ../secrets/pd-token.txt
+trace_path: logs/kv-groups
+measurement:
+  enabled: false
+  path: logs/calibration
+  warmup_requests: 3
+grouping:
+  strategy: prefill_pipeline
+  reprefill_strategy: reprefill_pipeline
+  bandwidth_bytes_per_second: 23208800
+  launch_seconds: 0.030028
+  kv_ready_intercept_seconds: null
+  kv_ready_seconds_per_token: null
+  max_group_bytes: 67108864
+  layer_compute_weights: null
+  p_to_d_ranges: null
+  d_to_p_ranges: null

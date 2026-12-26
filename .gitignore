@@ -1,0 +1,37 @@
+# Python cache and build output
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Local environments and secrets
+.venv/
+venv/
+env/
+.env
+.env.*
+
+# Local data and model/cache files
+data/wildchat_requests.jsonl
+data/*.jsonl.tmp
+models/
+checkpoints/
+.cache/
+hf_cache/
+
+# Logs and editor files
+*.log
+.vscode/
+.idea/
+*.swp
+secrets/
+configs/*.local.yaml
+kv-store/
+logs/
+outputs/
+~$*

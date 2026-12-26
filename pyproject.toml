@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen-pd-serving"
+version = "0.1.0"
+description = "PD-disaggregated prefill and re-prefill scheduling for vLLM"
+requires-python = ">=3.11"
+dependencies = ["PyYAML>=6.0"]
+
+[project.optional-dependencies]
+data = ["datasets>=3.0,<5", "transformers>=4.45,<5"]
+vllm = ["vllm==0.11.0"]
+calibration = ["numpy>=1.24", "scipy>=1.10"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

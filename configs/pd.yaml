@@ -1,0 +1,63 @@
+# 两台 Linux 服务器均安装本项目。当前硬件角色：P=2 x RTX A6000，D=2 x RTX A5000。
+# 复制为 pd.local.yaml 后填写真实地址和实际 GPU ID。
+# 每个 P 副本使用独立 GPU 组；两队列非空时至少两个 P 副本。
+tensor_parallel_size: 1
+block_size: 16
+max_model_len: 8192
+max_output_tokens: 128
+timeout_seconds: 180
+# ver3 对照实验。A/B 使用 locked，C/D 使用 async。两种模式均保持单条 Decode。
+history_export_mode: async
+# 普通在线工作负载继续保留生成历史。专用回放可同时打开下面两项。
+read_only_history: false
+prepare_reference_history: false
+# 同机回放时设为驱动、P、D 都能访问的同一绝对文件前缀，重启 P/D。
+timeline_path: null
+gpu_memory_utilization: 0.85
+# D GPU 历史页的 token 容量上限；为一个最大长度 decode 保留空间后还会缩小。
+# 按整个会话 LRU 淘汰；被淘汰的历史只报错，不根据文本重算。
+history_max_tokens: 8192
+
+p_endpoints:
+  - url: http://P_SERVER:60001
+    gpu_ids: [0]
+  - url: http://P_SERVER:60002
+    gpu_ids: [1]
+# 每个 D endpoint 是一个独立完整模型副本。TP=1 时一项占一张卡，
+# 增加项即可增加 D decode 副本；同一 session 会固定到同一项。
+d_endpoints:
+  - url: http://D_SERVER:60000
+    gpu_ids: [0]
+  # 增加 D 卡时复制一项并修改端口/GPU，例如：
+  # - url: http://D_SERVER:60001
+  #   gpu_ids: [1]
+# 旧配置只写 d_endpoint 也兼容，PDConfig 会转换成一项 d_endpoints。
+store_url: http://D_SERVER:60010
+# 三处（CLI、P、D）使用同一 token 的各自本地文件，不需要共享目录。
+token_file: ../secrets/pd-token.txt
+trace_path: logs/kv-groups
+
+# 两端启用后重启服务。额外 CUDA events/hooks 会扰动延迟，正式性能对比可关闭。
+measurement:
+  enabled: false
+  path: logs/calibration
+  # 每个 P worker 启动后的前 N 个真实任务标记 warmup，不自动丢弃。
+  warmup_requests: 3
+
+grouping:
+  # 论文相邻合并策略；placeholder 为每层一组基线，auto 为旧 DP。
+  strategy: prefill_pipeline
+  reprefill_strategy: reprefill_pipeline
+  # P=A6000、D=A5000 的真实 transfer_group 标定。
+  bandwidth_bytes_per_second: 23208800
+  launch_seconds: 0.030028
+  # KV 就绪模型 kappa(L) = phi0 + phi1*L；独立标定，不能混用层固定开销。
+  kv_ready_intercept_seconds: null
+  kv_ready_seconds_per_token: null
+  # 可选实测覆盖，格式为 [L, H, seconds]。
+  kv_ready_calibration_points: []
+  max_group_bytes: 67108864
+  layer_compute_weights: null
+  # null = 使用 strategy；或手工写连续区间，如 [[0, 4], [4, 12], [12, 28]]。
+  p_to_d_ranges: null
+  d_to_p_ranges: null

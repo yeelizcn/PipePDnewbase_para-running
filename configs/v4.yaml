@@ -1,0 +1,88 @@
+tensor_parallel_size: 1
+block_size: 16
+max_model_len: 8192
+max_output_tokens: 128
+timeout_seconds: 180
+history_export_mode: async
+read_only_history: false
+prepare_reference_history: false
+timeline_path: /tmp/pipepd-v4/timeline
+gpu_memory_utilization: 0.85
+history_max_tokens: 8192
+p_endpoints:
+- url: http://P_SERVER:60001
+  gpu_ids:
+  - 0
+- url: http://P_SERVER:60002
+  gpu_ids:
+  - 1
+d_endpoints:
+- url: http://D_SERVER:60000
+  gpu_ids:
+  - 0
+store_url: http://D_SERVER:60010
+token_file: ../secrets/pd-token.txt
+trace_path: logs/kv-groups
+measurement:
+  enabled: false
+  path: logs/calibration
+  warmup_requests: 3
+grouping:
+  strategy: prefill_pipeline
+  reprefill_strategy: reprefill_pipeline
+  bandwidth_bytes_per_second: 23208800
+  launch_seconds: 0.030028
+  kv_ready_intercept_seconds: null
+  kv_ready_seconds_per_token: null
+  kv_ready_calibration_points: []
+  max_group_bytes: 67108864
+  layer_compute_weights: null
+  p_to_d_ranges: null
+  d_to_p_ranges: null
+execution:
+  version: '4.1'
+  p_mode: independent
+  compute_streams: 4
+  enable_chunked_prefill: false
+  enable_history_aware_batching: false
+  enable_dynamic_incoming_grouping: false
+decode:
+  continuous_batching: true
+  max_active_sequences: 4
+communication:
+  p_send_streams: 4
+  p_receive_streams: 4
+  d_receive_streams: 4
+  d_history_export_streams: 4
+  send_workers: 4
+  receive_workers: 4
+  history_export_workers: 4
+  max_pending_transfers: 32
+admission:
+  max_inflight_requests: 24
+  max_pending_history_exports: 8
+  max_pending_output_transfers: 16
+  max_decode_sequences_per_replica: 8
+  max_inflight_kv_bytes: null
+  max_pinned_memory_bytes: null
+  max_gpu_buffer_bytes: null
+prediction:
+  preserve_single_request_model: true
+  concurrency_correction_enabled: false
+  batch_calibration_enabled: false
+  communication_calibration_enabled: false
+  allow_uncalibrated_fallback: true
+  calibration_status: diagnostic_only
+  rho: {}
+  batch_bins: []
+  links: {}
+prefill:
+  max_concurrent_requests: 4
+  max_batch_size: 4
+  max_new_tokens_per_batch: 4096
+  batch_wait_ms: 0
+reprefill:
+  max_concurrent_requests: 4
+  max_batch_size: 4
+  max_new_tokens_per_batch: 4096
+  batch_wait_ms: 0

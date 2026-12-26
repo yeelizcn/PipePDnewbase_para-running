@@ -1,4 +1,50 @@
-# qwen-pd-serving
+# PipePD ver4.1 · 独立前向与请求级 KV 传输
+
+PipePD 将大语言模型推理拆分为处理提示词的 P 端（Prefill / re-Prefill）和逐步生成 Token 的 D 端（Decode）。**本仓库让同一 P 副本上的多个请求分别执行前向，每个请求按自己的历史 KV 到达进度推进。**
+
+[本版配置与启动](VER4.1.md) · [版本对照与标定](VER4_COMPARISON.md) · [ver3 基线](VER3.md) · [ver4.2 批量前向](https://github.com/yeelizcn/PipePDnewbase_batching-inde-KV_transfer)
+
+## 从 ver3 到 ver4.1
+
+首次对照实验中，多轮会话的后续请求在出队前有较长等待。为了区分 P 端计算组织方式与 D 端排队的影响，ver4.1 和 ver4.2 **分别从 ver3 派生**，共用相同的通信机制和 Decode 准入策略。两版的主要区别在于同一 P 副本如何执行多条请求。
+
+| 环节 | ver3 | ver4.1 · 独立前向 | ver4.2 · 批量前向 |
+|---|---|---|---|
+| P 端执行 | 每副本一次处理一个请求 | 多条计算流，每请求一次前向 | 单条计算流，多个请求共用一次前向 |
+| 历史 KV 等待 | 当前请求按层等待 | 每个请求只等自己的当前层 | 同批成员等齐当前层所需历史 |
+| KV 传输 | 单请求分组流水线 | 请求独立分组，共用有上限的收发流池 | 与 ver4.1 相同，批内成员可在不同层发送 |
+| D 端生成 | 每副本单活跃序列 | 按会话互斥，副本内连续批处理 | 与 ver4.1 相同 |
+| 出队后的计算估时 | 单请求公式 | 单请求估时乘可选并发修正系数 | 按实际批次估算层耗时和 KV 就绪偏移 |
+
+### 如果请求 C 的第 5 层历史 KV 迟到
+
+A、B、C 各自持有计算流、KV 页表、Attention 元数据和写入回调。C 等待时，A 可以进入第 6 层，B 可以发送自己的层组。三个请求共享只读权重和有限的通信资源，实际推进速度仍受显存、算力和通道竞争影响。
+
+默认每个 P 副本最多同时执行 4 个独立前向，上限取 `max_concurrent_requests` 和 `execution.compute_streams` 的较小值。`max_batch_size` 不会把请求合并。启用并发修正后，规划器按派发时的并发估计选择 `ρ(c)`，单路取 1，未标定时默认保留原估计。验收时需对照 `forward_id`、`compute_stream_id` 和 GPU 时间线，检查 C 等待期间 A、B 的实际进度。
+
+### 共同的调度与传输机制
+
+- Prefill 与 re-Prefill 继续分卡、分队列。入队仍用 ver3 单请求估时、最短作业优先（SJF）和等待老化。单请求、单路运行沿用原预测公式。
+- D→P 默认逐层传输历史 KV，P→D 按请求动态合并层组，只回传新增 KV。没有引入 ver3.1 的入站动态合并、Chunked Prefill 或按历史长度凑批。
+- D 端按会话稳定路由，默认每副本最多 4 条活跃序列。P 端发布完成后，D 端仍需下载和安装 KV。慢传输可能影响同轮 Decode。
+
+## 启用与验证
+
+使用 [v4 配置模板](configs/v4.yaml) 创建 `configs/run.yaml`，按[启动说明](VER4.1.md)设置模型、服务地址、GPU 和凭据，并使用同一配置启动各服务。确认 `execution.p_mode` 为 `independent`。服务就绪后运行：
+
+```bash
+python -B main.py case.jsonl --backend vllm --pd-config configs/run.yaml --preserve-arrival-times --metrics-output case.csv
+```
+
+`case.jsonl` 的生成方法见本版启动说明。省略 `execution` 配置段会进入 ver3 兼容路径。模拟模式和 `--plan-only` 只用于基线检查。
+
+**验证范围**　本版开发时通过 94 项 CPU 测试，覆盖延迟历史、请求隔离、连续准入和异常回收。真实 GPU 上的多流计算重叠、吞吐与预测误差仍待验证。新预测参数默认标记为 `diagnostic_only`。
+
+---
+
+## 历史说明
+
+以下保留 ver3 及更早版本的部署与实验记录。运行 ver4.1 时，请以[本版文档](VER4.1.md)为准。
 
 ## PipePD_main_ver3 · 2026-12-17
 

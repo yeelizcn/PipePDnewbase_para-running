@@ -34,10 +34,17 @@ class Request:
     session_id: str | None = None
     turn_index: int | None = None
     layer_plan: TaskLayerPlan | None = None
+    max_output_tokens: int | None = None
+
+    def output_budget(self, default: int) -> int:
+        return default if self.max_output_tokens is None else self.max_output_tokens
 
     def __post_init__(self) -> None:
         """校验请求字段。"""
 
+        if self.max_output_tokens is not None and (
+                type(self.max_output_tokens) is not int or self.max_output_tokens <= 0):
+            raise ValueError("max_output_tokens must be a positive integer")
         if not self.request_id:
             raise ValueError("request_id must not be empty")
         if self.new_tokens <= 0:

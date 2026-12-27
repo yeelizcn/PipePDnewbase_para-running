@@ -146,7 +146,7 @@ class PDConfig:
             raise ValueError("token_ids 必须为非负整数")
         if require_token_ids and request.new_tokens + request.history_tokens != len(tokens):
             raise ValueError("L+H 必须等于真实 token_ids 长度")
-        if require_token_ids and len(tokens) + self.max_output_tokens > self.max_model_len:
+        if require_token_ids and len(tokens) + request.output_budget(self.max_output_tokens) > self.max_model_len:
             raise ValueError("prompt + max_output_tokens 超过 max_model_len")
         if require_token_ids and request.history_tokens % self.block:
             raise ValueError("H 必须是已缓存的完整页前缀；未缓存尾部计入 L")

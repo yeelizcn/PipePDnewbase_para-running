@@ -36,7 +36,7 @@ def prepare_requests(records, config, cost_model, *, plan_layers=False):
             raise ValueError("请求 ID 重复")
         if not request.session_id or type(request.turn_index) is not int or request.turn_index < 0:
             raise ValueError("真实输入需要 session_id 和非负整数 turn_index")
-        if (len(ids) + config.max_output_tokens > config.max_model_len
+        if (len(ids) + request.output_budget(config.max_output_tokens) > config.max_model_len
                 or any(type(i) is not int or i < 0 for i in ids)):
             raise ValueError("输入 token IDs 不合法或 prompt + 输出超过模型上下文长度")
         planned[request.request_id] = config.plan_request(request, cost_model) if plan_layers else request

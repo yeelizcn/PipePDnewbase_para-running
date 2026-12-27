@@ -210,7 +210,7 @@ class VLLMDClusterEndpoint:
             mark(decode_lock_acquired_ns=time.monotonic_ns())
             text = await replica.client.generate(
                 request.token_ids, load=kv.transfer_metadata,
-                max_tokens=self.config.max_output_tokens,
+                max_tokens=getattr(request, "max_output_tokens", None) or self.config.max_output_tokens,
                 retain_history={"session_id": request.session_id,
                                 "turn_index": request.turn_index},
                 measurement={**identity(self.config, request),

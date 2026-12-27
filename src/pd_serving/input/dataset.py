@@ -30,7 +30,11 @@ def _parse_item(item: dict[str, Any], index: int) -> RequestInput:
     new_tokens = item.get("new_tokens")
     if new_tokens is not None and (type(new_tokens) is not int or new_tokens <= 0):
         raise ValueError("new_tokens 必须是正整数")
+    budget = item.get("max_output_tokens")
+    if budget is not None and (type(budget) is not int or budget <= 0):
+        raise ValueError("max_output_tokens must be a positive integer")
     return RequestInput(
+        max_output_tokens=budget,
         request_id=request_id,
         prompt=prompt,
         history_tokens=history_tokens,
@@ -67,5 +71,7 @@ def load_dataset(path: str | Path) -> list[RequestInput]:
     for index, item in enumerate(items):
         if not isinstance(item, dict):
             raise ValueError(f"第 {index + 1} 条数据必须是对象")
+        if item.get("mode") == "offline_reference_replay" or "reference_output_ids" in item:
+            raise ValueError("Use --agent-reference to validate offline reference histories")
         result.append(_parse_item(item, index))
     return result

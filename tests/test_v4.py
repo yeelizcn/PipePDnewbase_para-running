@@ -140,7 +140,8 @@ class TestV4(unittest.IsolatedAsyncioTestCase):
         worker.client.history = rpc
         records = [
             RequestInput(
-                name, "", h, new_tokens=l, session_id=name, turn_index=1, token_ids=tuple(range(h + l))
+                name, "", h, new_tokens=l, session_id=name, turn_index=1,
+                token_ids=tuple(range(h + l)), max_output_tokens=l // 2
             )
             for name, h, l in [("A", 128, 64), ("B", 512, 128), ("C", 1024, 32)]
         ]
@@ -160,6 +161,11 @@ class TestV4(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(sorted(map(len, batches)), [1, 1, 1] if MODE == "independent" else [3])
             self.assertEqual(len(result.completed), 3)
+            self.assertEqual(
+                {call.kwargs["retain_history"]["session_id"]: call.kwargs["max_tokens"]
+                 for call in d.client.generate.await_args_list},
+                {"A": 32, "B": 64, "C": 16},
+            )
             self.assertFalse(jobs)
             for req in result.plan.reprefill:
                 self.assertEqual(len(req.layer_plan.d_to_p), cfg.layers)

@@ -4,6 +4,56 @@ PipePD 将大语言模型推理拆分为处理提示词的 P 端（Prefill / re-
 
 [本版配置与启动](VER4.1.md) · [版本对照与标定](VER4_COMPARISON.md) · [ver3 基线](VER3.md) · [ver4.2 批量前向](https://github.com/yeelizcn/PipePDnewbase_batching-inde-KV_transfer)
 
+## SWE-smith-PipePD-8192 离线参考回放
+
+两版共用 schema v1 与 `--agent-reference`。本次更新把每次调用的输出预算从 JSONL 传到规划器、D 端生成和指标 CSV。未指定预算的旧数据仍使用配置默认值。单层耗时公式、双队列 SJF、分卡、按请求独立分组传输和 D 连续 Decode 沿用原实现。4.1 每个请求单独前向，4.2 允许多个请求共享一次变长前向。
+
+### 数据来源和规模
+
+原始数据为 [SWE-bench/SWE-smith-trajectories 的 ticks 分片](https://huggingface.co/datasets/SWE-bench/SWE-smith-trajectories/tree/08e109b4a59eaeebf80e4675cd125d42e7ac99a4)，共 25,826 个会话、783,438 次调用。使用 [Qwen2.5-7B-Instruct 固定版本](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/a09a35458c702b33eeacc393d103063234e8bc28) 的聊天模板和 tokenizer。完整原轨迹能装入 8192 的候选为 1,636 个会话。构建器从对应任务的初始代码快照中按问题相关性选取 Python 片段，仅填入首轮剩余空间，后续恢复原始观察和参考回答。代码来源见 `sources.json`，筛选不要求任务解决成功。
+
+本次联调的 **已验证快照**（`release=verified`，`status=partial` 表示来源覆盖不完整，`data.jsonl` SHA-256 为 `e1402de48b60507b5c7f1c7addc95ff9ce952c9641a1330807d915ed9dd47036`）覆盖 721 个任务、1,313 个会话、14,705 次调用，其中后续调用 13,392 次。首轮 L 中位数 8,125，后续 L 中位数 181，1,271 个首轮恰好用满 8192。另有 323 个候选缺少可核实的初始代码分支，未纳入，详见 `pending.json`。已发布的会话均完整。发布内容会更新，复现实验时固定同一文件哈希，核对 `manifest.json` 和 `stats.json`。
+
+### 构建与运行
+
+构建脚本和数据位于仓库外的 `../Datasets/SWE-smith-PipePD-8192`。在独立构建目录中保留发布版脚本与 `sources.json`，按锁定的代码提交重建。已有数据和原始缓存时只需执行 `python publish.py verify` 复核。下载和构建需要网络、磁盘空间以及数据目录 README 列出的 Python 依赖。请保持 Python 断言开启。
+
+```bash
+python fetch.py
+python scan.py ticks
+python restore.py
+python build.py sample
+python batch.py
+python publish.py
+python publish.py verify
+python test_adapters.py
+python finalize.py
+```
+
+回到本仓库根目录。以下 Bash 命令适用于两版，默认选用各自的 `configs/v4.yaml`。
+
+```bash
+D=../Datasets/SWE-smith-PipePD-8192
+python main.py "$D/data.jsonl" --agent-reference --prepare-only
+python main.py "$D/sample.jsonl" --agent-reference --plan-only
+python main.py "$D/sample.jsonl" --agent-reference --reference-start 0 --reference-count 5
+PYTHONPATH=src python -m unittest discover -s tests
+```
+
+`--prepare-only` 逐行校验，两个版本均已通过上述 14,705 条数据的预检，`--plan-only` 只生成单请求计划，默认模拟后端只检查调度流程。真实运行时，从本版 v4.yaml 复制出 `configs/agent.local.yaml`，填写本地 P/D、KV 服务和凭据路径，保留 `max_model_len: 8192`、`block_size: 16`，在专用空 D 实例将 `prepare_reference_history` 和 `read_only_history` 都设为 true。按本文部署步骤用同一配置启动各服务，再执行以下命令。
+
+```bash
+python main.py "$D/sample.jsonl" --agent-reference --reference-count 5 --backend vllm --pd-config configs/agent.local.yaml --metrics-output outputs/agent.csv
+```
+
+### 回放语义和验证边界
+
+- 一行一次调用。按 session_id 核验从 0 连续的 turn_index、previous_request_id、来源与全局唯一 request_id。H 等于当前输入与上轮 `token_ids + reference_output_ids` 的最长公共前缀向下对齐到 16，L 等于完整输入长度减 H。首轮代码移除后，下一轮可能显著缩短。样例首轮 8141 + 51 = 8192，下一轮 H=528、L=373。
+- 每行 `max_output_tokens` 等于含 im_end 的参考回答长度，要求输入加预算不超过 8192。实际生成可提前停止。参考回答只用于校验和确定负载，D 端真实生成的文本不会改写后续输入。此模式没有在线执行工具或按模型实际回答驱动下一轮。禁止与混合预热或泊松重采样组合。
+- 可选 `arrival_time` 是相对秒数。省略时按同会话上次到达时间加 `tool_wait_seconds`，均缺省时同时到达。当前快照没有实测到达和工具耗时，默认同时到达。`--reference-start` 按零基请求偏移定位，`--reference-count` 指定精确条数。起点大于 0 时先验证前置记录，再将所选窗口的最早到达归零。相同会话可同时有多个只读历史版本，调度完成顺序可以不同于轨迹顺序。
+- `reference_window` 按 D 副本核验容量，在计时前用真实前向建立每个 H 对应的上一轮版本，退出时清理。外部已备好历史时只开只读选项，缺失、版本或前缀不符直接失败。每副本需要累计 H/16 页，另给活动 Decode 留空间。`sample.jsonl` 为主文件中的一个会话，24 条共 6,715 页，前 5 条为 448 页。默认历史上限 512 页，实际可用量还受 GPU KV 池约束。
+- 指标旁的 `.meta.json` 区分历史准备时间 `history_prepare_seconds`、正式回放时间 `replay_wall_seconds` 和含清理的窗口总时间 `window_wall_seconds`。两版对照时保持输入哈希、窗口、到达、模型、设备、历史容量、预热和网络条件一致。两版各通过 104 项 CPU 测试。CPU 模拟服务下前 5 条的 P 提交大小分别为 4.1 的 [1,1,1,1,1] 和 4.2 的 [1,4]。GPU 正确性、并发重叠、真实吞吐与延迟仍需实测。
+
 ## 从 ver3 到 ver4.1
 
 首次对照实验中，多轮会话的后续请求在出队前有较长等待。为了区分 P 端计算组织方式与 D 端排队的影响，ver4.1 和 ver4.2 **分别从 ver3 派生**，共用相同的通信机制和 Decode 准入策略。两版的主要区别在于同一 P 副本如何执行多条请求。

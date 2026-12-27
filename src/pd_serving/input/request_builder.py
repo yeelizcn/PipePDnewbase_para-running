@@ -20,6 +20,7 @@ class RequestInput:
     turn_index: int | None = None
     messages: tuple[dict[str, str], ...] = ()
     token_ids: tuple[int, ...] = ()
+    max_output_tokens: int | None = None
 
 
 def build_request(data: RequestInput, new_tokens: int) -> Request:
@@ -40,4 +41,5 @@ def build_request(data: RequestInput, new_tokens: int) -> Request:
         token_ids=data.token_ids,
         session_id=data.session_id,
         turn_index=data.turn_index,
+        max_output_tokens=data.max_output_tokens,
     )

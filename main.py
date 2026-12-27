@@ -178,6 +178,9 @@ async def run(
     arrival_seed: int = 0,
     preserve_arrival_times: bool = False,
     metrics_output: Path | None = None,
+    agent_reference: bool = False,
+    reference_start: int = 0,
+    reference_count: int | None = None,
     mixed_workload: bool = False,
     prefill_count: int = 2,
     reprefill_count: int = 2,
@@ -189,11 +192,29 @@ async def run(
         raise ValueError("真实混合模式需要 backend=vllm，不能与 prepare-only/plan-only 同用")
     model_config = _read_yaml(root / "configs" / "model.yaml")
     model = model_config["model"]
-    if backend == "vllm" and not plan_only and not prepare_only:
+    if backend == "vllm" or plan_only or agent_reference:
         from pd_serving.runtime.pd_config import PDConfig
-        PDConfig(pd_config_path or root / "configs" / "pd.yaml",
-                 root / "configs" / "model.yaml").require_deployable()
-    if _is_wildchat_source(dataset):
+        default_config = "v4.yaml" if agent_reference else "pd.yaml"
+        config = PDConfig(pd_config_path or root / "configs" / default_config,
+                          root / "configs" / "model.yaml")
+        if backend == "vllm" and not plan_only and not prepare_only:
+            config.require_deployable()
+    if agent_reference:
+        from pd_serving.input.agent_reference import check_config, iter_reference, load_reference
+        if not dataset or mixed_workload or arrival_rate is not None or output is not None:
+            raise ValueError("agent reference requires a local trace without rewriting or resampling")
+        check_config(config, executing=backend == "vllm" and not (prepare_only or plan_only))
+        if prepare_only:
+            total = sum(1 for _ in iter_reference(dataset, start=reference_start, count=reference_count))
+            print(f"Validated {total} offline reference requests")
+            return
+        records = load_reference(dataset, start=reference_start, count=reference_count)
+        preserve_arrival_times = True
+        print(f"Offline reference replay: {len(records)} requests, "
+              f"{sum(r.history_tokens for r in records) // 16} history pages")
+    elif reference_start or reference_count is not None:
+        raise ValueError("window selection requires --agent-reference")
+    elif _is_wildchat_source(dataset):
         records = load_wildchat(
             str(model["name"]), limit=limit, split=split, revision=revision,
             model_revision=(model_revision or str(model.get("revision", "main"))),
@@ -204,13 +225,10 @@ async def run(
     if not records:
         raise RuntimeError("数据集没有转换出可执行请求，请检查 limit、split 或数据内容")
     if mixed_workload:
-        from pd_serving.runtime.pd_config import PDConfig
         from pd_serving.runtime.mixed_workload import prepare_mixed_workload
         if arrival_rate is not None:
             # 提前校验，避免预热完成后才发现到达参数错误。
             apply_poisson_arrivals([], rate=arrival_rate, seed=arrival_seed)
-        config = PDConfig(pd_config_path or root / "configs" / "pd.yaml",
-                          root / "configs" / "model.yaml")
         if model_revision is not None and model_revision != config.model["revision"]:
             raise ValueError("真实混合模式 tokenizer revision 必须与 P/D 模型一致")
         if ((p_gpu_count is not None and p_gpu_count != len(config.data["p_endpoints"]) * config.tp)
@@ -242,10 +260,7 @@ async def run(
         clusters.get("gpus_per_worker", 1) if gpus_per_worker is None else gpus_per_worker
     )
     if backend == "vllm" or plan_only:
-        from pd_serving.runtime.pd_config import PDConfig
         from pd_serving.runtime.real_runner import prepare_requests, run_real_dataset
-        config = PDConfig(pd_config_path or root / "configs" / "pd.yaml",
-                          root / "configs" / "model.yaml")
         config.experiment_id = experiment_id
         if model_revision is not None and model_revision != config.model["revision"]:
             raise ValueError("真实模式 tokenizer revision 必须与 P/D 模型 revision 相同")
@@ -275,7 +290,7 @@ async def run(
     else:
         print("执行模式: 模拟 P/D（不加载模型、不传输真实 KV）", flush=True)
         from pd_serving.runtime.pd_config import PDConfig
-        simulated_config = PDConfig(
+        simulated_config = config if agent_reference else PDConfig(
             pd_config_path or root / "configs" / "pd.yaml",
             root / "configs" / "model.yaml",
         )
@@ -295,6 +310,9 @@ async def run(
             request_planner=group_simulated,
             preserve_arrival_times=preserve_arrival_times or arrival_rate is not None,
         )
+    if agent_reference:
+        result.summary.update(replay_mode="offline_reference_replay", reference_start=reference_start,
+                              reference_count=len(records))
     if metrics_output:
         from pd_serving.runtime.measurements import write_request_metrics
         write_request_metrics(metrics_output, result, engine.cost_model,
@@ -325,6 +343,10 @@ def main() -> None:
         "dataset", nargs="?",
         help="默认读取 Hugging Face WildChat-1M；也可传 wildchat、数据集 URL 或本地 .json/.jsonl",
     )
+    parser.add_argument("--agent-reference", action="store_true",
+                        help="Replay offline SWE-smith JSONL with read-only reference histories")
+    parser.add_argument("--reference-start", type=int, default=0, help="Zero-based request offset")
+    parser.add_argument("--reference-count", type=int, help="Exact number of requests to replay")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument("--limit", type=int, default=100, help="WildChat 读取的对话数")
     parser.add_argument("--split", default="train", help="Hugging Face 数据集 split")
@@ -377,6 +399,8 @@ def main() -> None:
         arrival_rate=args.arrival_rate, arrival_seed=args.arrival_seed,
         preserve_arrival_times=args.preserve_arrival_times,
         metrics_output=args.metrics_output,
+        agent_reference=args.agent_reference, reference_start=args.reference_start,
+        reference_count=args.reference_count,
         mixed_workload=args.mixed_workload, prefill_count=args.prefill_count,
         reprefill_count=args.reprefill_count, mixed_artifacts=args.mixed_artifacts,
     ))

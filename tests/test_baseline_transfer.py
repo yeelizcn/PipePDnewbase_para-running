@@ -70,7 +70,7 @@ class BaselineTransferTests(unittest.TestCase):
     def test_preparation_covers_long_inputs_and_preserves_old_runs(self):
         with TemporaryDirectory() as folder:
             output = Path(folder) / "prepared"
-            manifest = prepare("configs/pd.local.yaml", "configs/model.yaml", output)
+            manifest = prepare("configs/pd.yaml", "configs/model.yaml", output)
             self.assertEqual(len(manifest["files"]), 40)
             self.assertGreaterEqual(manifest["max_group_bytes"], manifest["largest_raw_group_bytes"])
             whole = yaml.safe_load((output / "whole_forward.yaml").read_text())
@@ -79,7 +79,7 @@ class BaselineTransferTests(unittest.TestCase):
             sample = json.loads((output / manifest["files"][0]["path"]).read_text())
             self.assertEqual(len(sample["token_ids"]), sample["new_tokens"])
             with self.assertRaises(FileExistsError):
-                prepare("configs/pd.local.yaml", "configs/model.yaml", output)
+                prepare("configs/pd.yaml", "configs/model.yaml", output)
 
 
 if __name__ == "__main__":

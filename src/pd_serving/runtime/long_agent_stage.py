@@ -56,7 +56,8 @@ async def measured(a, output, report, worker):
     from .long_agent_backend import PipePDLongBackend
 
     build_started = time.monotonic()
-    device = AscendDeviceOps(a.model, devices=tuple(range(8)), trace=report)
+    device = AscendDeviceOps(a.model, devices=tuple(range(8)), trace=report,
+                             inject_delay=a.phase=="smoke")
     build_seconds = time.monotonic()-build_started
     g = device.g
     calibration = json.loads(a.calibration.read_text(encoding="utf-8"))

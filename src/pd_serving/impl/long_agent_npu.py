@@ -39,17 +39,20 @@ class PState:
     hidden: object
     lengths: tuple
     start: object
+    start_ns: int
 
 
 class AscendDeviceOps:
     """No calls to NeuBox here; require a validated allocated logical mapping."""
 
-    def __init__(self, model_path, *, devices, trace, verification_only=False):
+    def __init__(self, model_path, *, devices, trace, verification_only=False, inject_delay=False):
         half = 1 if verification_only else 4
         if (len(devices) != half*2 or len(set(devices)) != half*2
                 or any(type(d) is not int or d < 0 for d in devices)):
             raise ValueError("four distinct P and four distinct D logical devices required")
         self.trace = trace
+        self.inject_delay = inject_delay
+        self.audit_layer = inject_delay
         self.g = Geometry.load(model_path)
         self.p = [QwenKernels(self.g, model_path, i) for i in devices[:half]]
         self.d = [QwenKernels(self.g, model_path, i) for i in devices[half:]]
@@ -156,6 +159,13 @@ class AscendDeviceOps:
         if not h or layers & ticket.inbound or ticket.slot.version != member.execution.previous_version:
             raise RuntimeError("repeated/missing history or stale D version")
         ticket.inbound.update(layers)
+        if self.inject_delay:
+            self.inject_delay = False
+            self.trace(dict(event="history_delay_start", P=forward.replica, forward_id=forward.forward_id,
+                            request_id=rid, at_ns=monotonic_ns()))
+            await asyncio.sleep(0.5)
+            self.trace(dict(event="history_delay_end", P=forward.replica, forward_id=forward.forward_id,
+                            request_id=rid, at_ns=monotonic_ns()))
         values = tuple(decoder.view(i, ticket.slot, 0, h) for i in range(segment.start, segment.end))
         result = await self.copy_group(decoder.model, dst, values)
         size = sum(x.key.numel()*x.key.element_size()+x.value.numel()*x.value.element_size() for x in result)
@@ -198,7 +208,7 @@ class AscendDeviceOps:
                 pos.extend(range(h, len(t.token_ids)))
                 lengths.append(len(t.token_ids)-h)
             return PState(self.torch.tensor(pos, device=model.device, dtype=self.torch.long),
-                          model.embed(ids), tuple(lengths), ev)
+                          model.embed(ids), tuple(lengths), ev, monotonic_ns())
         return await self.blocking(model.device, stream, initialize)
 
     async def layer(self, forward, layer, state, prefixes):
@@ -217,7 +227,12 @@ class AscendDeviceOps:
             state.hidden = model.residual(state.hidden, output, layer)
             return pieces, written
         pieces, event = await self.blocking(model.device, stream, compute)
-        ready = asyncio.create_task(self.blocking(model.device, stream, event.synchronize))
+        async def fence():
+            await self.blocking(model.device, stream, event.synchronize)
+            if self.audit_layer:
+                self.trace(dict(event="p_layer_write_ready", P=forward.replica, forward_id=forward.forward_id,
+                                stream=int(stream.npu_stream), layer=layer, at_ns=monotonic_ns()))
+        ready = asyncio.create_task(fence())
         async def wait_ready():
             await asyncio.shield(ready)
         return state, tuple((kv, wait_ready()) for kv in pieces)
@@ -240,7 +255,7 @@ class AscendDeviceOps:
         self.trace({"event": "p_forward", "forward_id": forward.forward_id, "P": forward.replica,
                     "device": model.index, "device_stream": int(stream_id), "elapsed_ms": ms,
                     "members": [m.request.request_id for m in forward.members],
-                    "new_tokens": list(state.lengths), "finished_ns": monotonic_ns()})
+                    "new_tokens": list(state.lengths), "started_ns": state.start_ns, "finished_ns": monotonic_ns()})
         return tokens
 
     async def destination(self, forward):

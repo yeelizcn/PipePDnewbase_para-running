@@ -114,8 +114,17 @@ class QwenKernels:
 
     def paged(self, query, cache, blocks, lengths):
         g = self.g
+        # FIA V3 with BSH query accepts rank-3 BnBsH KV. PipePD keeps its
+        # token-major page layout for slot writes and transport; fuse only the
+        # two inner axes at the ABI boundary, without copying the whole arena.
+        def as_bnbsh(tensor):
+            if (tensor.ndim != 4 or tensor.shape[1:] != (g.page_size, g.kv_heads, g.head_dim)
+                    or not tensor.is_contiguous()):
+                raise ValueError("expected contiguous PipePD paged KV [block, token, head, dim]")
+            return tensor.view(tensor.shape[0], g.page_size, g.kv_heads * g.head_dim)
+
         return self.npu.npu_fused_infer_attention_score(
-            query.reshape(-1, 1, g.hidden), cache.key, cache.value, input_layout="BSH",
+            query.reshape(-1, 1, g.hidden), as_bnbsh(cache.key), as_bnbsh(cache.value), input_layout="BSH",
             num_heads=g.q_heads, num_key_value_heads=g.kv_heads, scale=g.head_dim**-0.5,
             actual_seq_lengths=[1]*len(lengths), actual_seq_lengths_kv=lengths,
             block_table=blocks, block_size=g.page_size)[0]

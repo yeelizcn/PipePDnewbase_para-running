@@ -170,6 +170,7 @@ async def prefill_layers(forward, ops):
                 del staged[rid][i]
 
         state = await ops.begin(forward)
+        probe = getattr(ops, "history_probe", None)
         for layer in range(layers):
             inputs = []
             for m in members:
@@ -181,6 +182,10 @@ async def prefill_layers(forward, ops):
                     inputs.append(None)
                 else:
                     load, i, expected = entry
+                    # Smoke only: withhold the real history from this layer's
+                    # consumer, not the transfer lane or the entire replica.
+                    if probe is not None:
+                        await probe.delay_delivery(forward, layer)
                     historical = await asyncio.shield(load)
                     if len(historical) != expected:
                         raise RuntimeError("incomplete D-to-P history group")

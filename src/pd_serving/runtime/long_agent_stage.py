@@ -57,7 +57,7 @@ async def measured(a, output, report, worker):
 
     build_started = time.monotonic()
     device = AscendDeviceOps(a.model, devices=tuple(range(8)), trace=report,
-                             inject_delay=a.phase=="smoke")
+                             inject_delay=a.phase == "smoke")
     build_seconds = time.monotonic()-build_started
     g = device.g
     calibration = json.loads(a.calibration.read_text(encoding="utf-8"))
@@ -91,6 +91,8 @@ async def measured(a, output, report, worker):
                                         "transport": "pinned_host_two_leg", "precision":"bf16",
                                         "mode": VERSION_MODE, "physical_devices": worker["assigned_devices"],
                                         "task_id": worker["task_id"], "snapshot": a.source})
+    if a.phase == "smoke":
+        device.history_probe.require_complete()
     if device.tickets or any(d.slots for d in device.decoders):
         raise RuntimeError("unfinished D session or transfer lease")
     memory = []

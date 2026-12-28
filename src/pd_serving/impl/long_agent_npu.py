@@ -31,6 +31,7 @@ class Ticket:
     p_to_d: int = 0
     d_to_p: int = 0
     outbound: set = field(default_factory=set)
+    importing: set = field(default_factory=set)
     inbound: set = field(default_factory=set)
 
 
@@ -79,7 +80,13 @@ class AscendDeviceOps:
         task = asyncio.create_task(asyncio.to_thread(in_context))
         self.fences.add(task)
         task.add_done_callback(self.fences.discard)
-        return await asyncio.shield(task)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # A cancelled coroutine must not release a copy-lane lock while
+            # its thread is still enqueuing work or using pinned buffers.
+            await asyncio.gather(task, return_exceptions=True)
+            raise
 
     def p_context(self, f):
         return self.p[f.replica], self.p_streams[f.replica][f.stream]
@@ -156,14 +163,17 @@ class AscendDeviceOps:
         dst = self.p[forward.replica]
         h = member.request.history_tokens
         layers = set(range(segment.start, segment.end))
-        if not h or layers & ticket.inbound or ticket.slot.version != member.execution.previous_version:
+        if (not h or layers & (ticket.importing | ticket.inbound)
+                or ticket.slot.version != member.execution.previous_version):
             raise RuntimeError("repeated/missing history or stale D version")
-        ticket.inbound.update(layers)
+        ticket.importing.update(layers)
         values = tuple(decoder.view(i, ticket.slot, 0, h) for i in range(segment.start, segment.end))
         result = await self.copy_group(decoder.model, dst, values)
         size = sum(x.key.numel()*x.key.element_size()+x.value.numel()*x.value.element_size() for x in result)
         if size != segment.byte_size:
             raise RuntimeError("history migration bytes mismatch")
+        ticket.importing.difference_update(layers)
+        ticket.inbound.update(layers)
         ticket.d_to_p += size
         self.trace_group(forward, member, segment, "D_TO_P", size, started)
         return result
@@ -230,41 +240,39 @@ class AscendDeviceOps:
             await self.blocking(model.device, stream, event.synchronize)
             if probe is not None:
                 probe.fenced(forward, int(stream.npu_stream), layer, issued_ns)
-        ready = asyncio.create_task(fence())
-        async def wait_ready():
-            await asyncio.shield(ready)
-        return state, tuple((kv, wait_ready()) for kv in pieces)
+        # The caller owns this single shared write event in its TaskGroup.
+        return state, pieces, fence
 
     async def finish_prefill(self, forward, state):
         model, stream = self.p_context(forward)
+
         def finish():
-            total, at = 0, []
-            for length in state.lengths:
-                total += length
-                at.append(total-1)
-            ix = self.torch.tensor(at, device=model.device, dtype=self.torch.long)
-            tokens = model.greedy(state.hidden.index_select(0, ix))
+            # Same terminal norm as the v4 P worker, without an LM head.
+            model.norm(state.hidden, "model.norm.weight")
             end = self.torch.npu.Event(enable_timing=True)
             end.record(stream)
-            out = tokens.cpu().tolist()
             end.synchronize()
-            return out, state.start.elapsed_time(end), stream.npu_stream
-        tokens, ms, stream_id = await self.blocking(model.device, stream, finish)
+            return state.start.elapsed_time(end), stream.npu_stream
+
+        ms, stream_id = await self.blocking(model.device, stream, finish)
         self.trace({"event": "p_forward", "forward_id": forward.forward_id, "P": forward.replica,
                     "device": model.index, "device_stream": int(stream_id), "elapsed_ms": ms,
                     "members": [m.request.request_id for m in forward.members],
+                    "prediction": forward.prediction,
                     "new_tokens": list(state.lengths), "started_ns": state.start_ns, "finished_ns": monotonic_ns()})
-        return tokens
 
-    async def destination(self, forward):
-        result = []
-        for m in forward.members:
-            ticket = self.tickets[m.request.request_id]
-            if ticket.slot.arrived != set(range(self.g.layers)):
-                raise RuntimeError("incomplete suffix migration")
-            del self.tickets[m.request.request_id]
-            result.append((ticket.slot, ticket.p_to_d, ticket.d_to_p))
-        return tuple(result)
+    async def destination(self, member):
+        request = member.request
+        ticket = self.tickets[request.request_id]
+        layers = set(range(self.g.layers))
+        if (ticket.slot.request_id != request.request_id or ticket.d != member.execution.d_replica
+                or ticket.importing or ticket.inbound != (layers if request.history_tokens else set())
+                or ticket.outbound != layers or ticket.slot.arrived != layers
+                or ticket.p_to_d != request.new_tokens * self.g.kv_bytes_per_token
+                or ticket.d_to_p != request.history_tokens * self.g.kv_bytes_per_token):
+            raise RuntimeError("incomplete or foreign migration receipt")
+        del self.tickets[request.request_id]
+        return ticket.slot, ticket.p_to_d, ticket.d_to_p
 
 
 class PagedD:
@@ -282,6 +290,11 @@ class PagedD:
     def reserve(self, rd):
         t = rd.turn
         slot = self.slots.get(t.session_id)
+        expected = t.turn_index-1 if t.turn_index else None
+        if (rd.previous_version != expected or t.turn_index < 0
+                or not 0 <= rd.h_used < len(t.token_ids) or rd.h_used % self.g.page_size
+                or len(t.token_ids) + t.budget - 1 > self.g.max_tokens or t.budget < 1):
+            raise RuntimeError("invalid session version, page alignment or capacity")
         if t.turn_index == 0:
             if slot is not None or rd.h_used or len(self.slots) == D_ACTIVE:
                 raise RuntimeError("first turn with stale KV or no free slot")
@@ -308,7 +321,35 @@ class PagedD:
         if (self.slots.get(t.session_id) is not slot or slot.request_id != t.request_id
                 or slot.arrived != set(range(self.g.layers))):
             raise RuntimeError("D cannot consume partial or unrelated migrated KV")
+        # GPU GroupedKVConnector matches only full pages, leaving at least
+        # one prompt token to recompute for logits. P still sends the entire
+        # suffix; the local tail overwrite is not a second migration.
+        n = len(t.token_ids)
+        start = (n-1) // self.g.page_size * self.g.page_size
+        if not 0 <= arrived.request.h_used <= start < n <= self.g.max_tokens:
+            raise RuntimeError("invalid D prompt tail")
+        first = await self.owner.blocking(self.model.device, self.compute, self.prompt_tail,
+                                          slot, t.token_ids, start)
         slot.tokens = list(t.token_ids)
+        self.owner.trace({"event": "d_prompt_tail", "device": self.model.index,
+                          "request_id": t.request_id, "matched": start, "recomputed": n-start})
+        return first
+
+    def prompt_tail(self, slot, ids, start):
+        m, torch = self.model, self.torch
+        n = len(ids)
+        positions = torch.arange(start, n, device=m.device, dtype=torch.long)
+        x = m.embed(ids[start:])
+        for layer in range(self.g.layers):
+            q, kv = m.project(x, layer, positions)
+            prefix = self.view(layer, slot, 0, start) if start else None
+            target = self.view(layer, slot, start, n)
+            target.key.copy_(kv.key)
+            target.value.copy_(kv.value)
+            attention = m.packed(q, (kv,), (prefix,), (n-start,))
+            x = m.residual(x, attention, layer)
+        # Blocking D-to-host read fences the prompt writes and first token.
+        return int(m.greedy(x[-1:]).cpu()[0])
 
     async def step(self, batch_id, batch):
         g, m, torch = self.g, self.model, self.torch

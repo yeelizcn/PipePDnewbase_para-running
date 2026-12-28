@@ -10,7 +10,6 @@ from .long_agent import D_ACTIVE, Done, Round, Token
 class Arrived:
     request: Round
     binding: object  # ready destination-KV handle; backend owns device validation
-    first_id: int
     p_replica: int
     forward_id: str
     p_to_d_bytes: int
@@ -46,13 +45,15 @@ class ContinuousDecode:
         round_ = arrived.request
         t = round_.turn
         if (round_.d_replica != self.replica or t.session_id in self.live
-                or len(self.live) >= D_ACTIVE or not self.token_id(arrived.first_id)):
-            raise RuntimeError("D replica, capacity, session exclusivity or first token mismatch")
+                or len(self.live) >= D_ACTIVE):
+            raise RuntimeError("D replica, capacity or session exclusivity mismatch")
         try:
-            await self.ops.accept(arrived)
-            member = _Live(arrived, 1, arrived.first_id)
+            first_id = await self.ops.accept(arrived)
+            if not self.token_id(first_id):
+                raise RuntimeError("invalid first token from D prompt tail")
+            member = _Live(arrived, 1, first_id)
             self.live[t.session_id] = member
-            emit(t.request_id, Token(0, arrived.first_id))
+            emit(t.request_id, Token(0, first_id))
             if t.budget == 1:
                 await self.finish(member, emit)
         except BaseException:

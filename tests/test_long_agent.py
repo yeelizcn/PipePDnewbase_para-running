@@ -72,14 +72,14 @@ class FakeOps:
         ids = tuple(m.request.request_id for m in forward.members)
         self.log.append(("layer", forward.forward_id, layer, ids))
 
-        async def ready(rid):
+        async def ready():
             await asyncio.sleep(0)
-            self.kv_seen.add((rid, layer))
+            self.kv_seen.update((rid, layer) for rid in ids)
 
         for m, h in zip(forward.members, history, strict=True):
             if h != ((m.request.request_id, layer) if m.request.history_tokens else None):
                 raise RuntimeError("read wrong history")
-        return state, tuple(((rid, layer), ready(rid)) for rid in ids)
+        return state, tuple((rid, layer) for rid in ids), ready
 
     async def send_delta(self, forward, member, segment, data):
         assert data and all(piece in self.kv_seen for piece in data)
@@ -87,15 +87,17 @@ class FakeOps:
         self.bytes[member.request.request_id][0] += segment.byte_size
 
     async def finish_prefill(self, forward, state):
-        return tuple(9 for m in forward.members)
+        self.log.append(("compute_done", forward.forward_id))
 
-    async def destination(self, forward):
-        return tuple((m.request.request_id, *self.bytes[m.request.request_id]) for m in forward.members)
+    async def destination(self, member):
+        rid = member.request.request_id
+        return rid, *self.bytes[rid]
 
     async def accept(self, arrived):
         t = arrived.request.turn
         if t.turn_index and self.versions.get(t.session_id, -1) != arrived.request.previous_version:
             raise RuntimeError("missing previous KV")
+        return 9
 
     async def step(self, step_id, batch):
         self.log.append(("decode", step_id, tuple(x[0] for x in batch)))
@@ -212,7 +214,7 @@ class LongAgentTests(unittest.IsolatedAsyncioTestCase):
 
         def arrival(s, budget):
             t = turn(s, 0, [3]*16, budget=budget)
-            return Arrived(scope(t), t.request_id, 9, 0, "f", KV_BYTES*16, 0)
+            return Arrived(scope(t), t.request_id, 0, "f", KV_BYTES*16, 0)
 
         await decoder.admit(arrival("a", 2), emit)
         await decoder.admit(arrival("b", 4), emit)
@@ -222,3 +224,171 @@ class LongAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await decoder.step(emit), ("b-0",))
         self.assertEqual(tuple(decoder.live), ())
         self.assertEqual({rid for rid, event in seen if isinstance(event, Done)}, {"a-0", "b-0", "c-0"})
+
+
+class ForwardParityTests(unittest.IsolatedAsyncioTestCase):
+    def test_actual_forward_uses_gpu_predictor_without_changing_sjf(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from pd_serving.runtime.prediction import predict
+        from pd_serving.scheduler import CostModel
+
+        cfg = dict(CFG, layer_compute_weights=[1, 3], layer_fixed_seconds=1e-5,
+                   p_to_d_ranges=None, launch_seconds=1e-4)
+        scheduler = PrefillScheduler(cfg)
+        for i, (length, history) in enumerate(((51, 32), (9, 16))):
+            t = turn(str(i), 1, [1]*(history+length), h=history)
+            scheduler.submit(scope(t, h=history, d=i), 0)
+        original = dict(scheduler.pending)
+        forwards = scheduler.dispatch(0)
+        self.assertEqual([m.request.new_tokens for f in forwards for m in f.members], [9, 51])
+        cost = CostModel(64, 128, 1e-12, 1e-6, 1e-11, 1e-10, num_layers=2, layer_fixed_seconds=1e-5)
+        reference = SimpleNamespace(model=cfg, tp=1, data=dict(grouping=cfg, prediction=dict(
+            concurrency_correction_enabled=False, batch_calibration_enabled=False,
+            communication_calibration_enabled=False, allow_uncalibrated_fallback=True)))
+        for index, f in enumerate(forwards):
+            requests = [m.request for m in f.members]
+            single = [replace(r, layer_plan=scheduler.plan(r)) for r in requests]
+            concurrency = len(single) if VERSION_MODE == Mode.BATCHED else index+1
+            routes = [f"P0:D{4+m.execution.d_replica}" for m in f.members]
+            predicted, metadata = predict(single, reference, cost, concurrency, routes)
+            self.assertEqual(requests, predicted)
+            self.assertEqual(f.prediction, metadata)
+            for m in f.members:
+                self.assertEqual(m.seconds, original[m.request.request_id].seconds)
+                plan = m.request.layer_plan
+                self.assertEqual(sum(s.byte_size for s in plan.p_to_d), m.request.new_tokens*KV_BYTES)
+                self.assertEqual(sum(s.byte_size for s in plan.d_to_p), m.request.history_tokens*KV_BYTES)
+
+    def test_oversized_head_cannot_stall_or_bypass_token_budget(self):
+        scheduler = PrefillScheduler(CFG)
+        with self.assertRaises(ValueError):
+            scheduler.submit(scope(turn("too_big", 0, [3]*16385)), 0)
+        self.assertFalse(scheduler.pending)
+
+    async def test_history_prefetch_is_one_group_ahead(self):
+        scheduler = PrefillScheduler(CFG)
+        scheduler.submit(scope(turn("late", 1, [1]*33, h=16), h=16), 0)
+        f, = scheduler.dispatch(0)
+        ops = FakeOps()
+        ops.late = "late-1"
+        await ops.reserve(f)
+        task = asyncio.create_task(prefill_layers(f, ops))
+        try:
+            async with asyncio.timeout(2):
+                while ("requested", ops.late, 0) not in ops.log:
+                    await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertNotIn(("requested", ops.late, 1), ops.log)
+        finally:
+            ops.block.set()
+            await task
+        self.assertIn(("requested", ops.late, 1), ops.log)
+
+    async def test_slow_transfer_holds_only_its_own_destination_not_compute(self):
+        waiting, resume = asyncio.Event(), asyncio.Event()
+
+        class Slow(FakeOps):
+            async def send_delta(self, forward, member, segment, data):
+                if member.request.request_id == "slow-0" and segment.end == 2:
+                    waiting.set()
+                    await resume.wait()
+                await super().send_delta(forward, member, segment, data)
+
+        backend = PipePDLongBackend(Slow(), CFG)
+        scheduler = backend.scheduler
+        scheduler.submit(scope(turn("slow", 0, [1]*17)), 0)
+        if VERSION_MODE == Mode.BATCHED:
+            scheduler.submit(scope(turn("fast", 0, [2]*18), d=1), 0)
+        f, = scheduler.dispatch(0)
+        job = asyncio.create_task(backend.p_job(f))
+        try:
+            async with asyncio.timeout(2):
+                await waiting.wait()
+                self.assertFalse(scheduler.active[f.replica])
+                if VERSION_MODE == Mode.BATCHED:
+                    fast = await backend.d_queue[1].get()
+                    self.assertEqual(fast.request.turn.request_id, "fast-0")
+                    self.assertEqual(fast.p_to_d_bytes, 18*KV_BYTES)
+                self.assertTrue(backend.d_queue[0].empty())
+                scheduler.submit(scope(turn("next", 0, [3]*19)), 1)
+                new, = scheduler.dispatch(1)
+                self.assertEqual((new.replica, new.stream), (f.replica, f.stream))
+        finally:
+            resume.set()
+            await job
+        self.assertIs(scheduler.active[new.replica][new.stream], new)
+        self.assertEqual(backend.d_queue[0].get_nowait().p_to_d_bytes, 17*KV_BYTES)
+        self.assertTrue(backend.d_queue[0].empty())
+
+    async def test_failed_copy_does_not_publish_or_reuse_stale_receipt(self):
+        class Broken(FakeOps):
+            async def send_delta(self, *args):
+                raise RuntimeError("copy failed")
+
+        backend = PipePDLongBackend(Broken(), CFG)
+        backend.scheduler.submit(scope(turn("x", 0, [1]*20)), 0)
+        f, = backend.scheduler.dispatch(0)
+        with self.assertRaises(ExceptionGroup) as failure:
+            await backend.p_job(f)
+        self.assertIn("copy failed", repr(failure.exception))
+        self.assertTrue(backend.d_queue[0].empty())
+        self.assertFalse(backend.scheduler.active[f.replica])
+
+    def test_draining_members_still_consume_bounded_transfer_slots(self):
+        from pd_serving.runtime.long_agent_p import MAX_EXPORTS, MAX_OUTPUTS
+
+        for h, cap in [(0, MAX_OUTPUTS), (16, MAX_EXPORTS)]:
+            scheduler = PrefillScheduler(CFG)
+            for i in range(cap+1):
+                t = turn(str(i), int(bool(h)), [1]*33, h=h)
+                scheduler.submit(scope(t, h=h), 0)
+            forwards = scheduler.dispatch(0)
+            self.assertEqual(sum(len(f.members) for f in forwards), cap)
+            for f in forwards:
+                scheduler.finish(f)
+            self.assertFalse(scheduler.dispatch(1))
+            scheduler.finish_output(forwards[0].members[0])
+            last, = scheduler.dispatch(1)
+            self.assertEqual(len(last.members), 1)
+            self.assertFalse(scheduler.pending)
+
+    async def test_cancelled_send_never_publishes_a_receipt(self):
+        class Cancelled(FakeOps):
+            async def send_delta(self, *args):
+                raise asyncio.CancelledError()
+
+        backend = PipePDLongBackend(Cancelled(), CFG)
+        backend.scheduler.submit(scope(turn("x", 0, [1]*20)), 0)
+        f, = backend.scheduler.dispatch(0)
+        with self.assertRaisesRegex(RuntimeError, "missing destination"):
+            await backend.p_job(f)
+        self.assertTrue(backend.d_queue[0].empty())
+        self.assertFalse(backend.scheduler.active[f.replica])
+
+    async def test_invalid_d_first_token_is_not_published_or_committed(self):
+        class Broken(FakeOps):
+            async def accept(self, arrived):
+                return -1
+
+        ops = Broken()
+        decoder = ContinuousDecode(0, ops)
+        events = []
+        arrived = Arrived(scope(turn("x", 0, [1]*16, budget=1)), "x", 0, "f", KV_BYTES*16, 0)
+        with self.assertRaisesRegex(RuntimeError, "first token"):
+            await decoder.admit(arrived, lambda *entry: events.append(entry))
+        self.assertTrue(decoder.poisoned)
+        self.assertFalse(events or ops.finished)
+
+    async def test_cancelled_import_fails_the_job_instead_of_stranding_client(self):
+        class Cancelled(FakeOps):
+            async def import_history(self, *args):
+                raise asyncio.CancelledError()
+
+        backend = PipePDLongBackend(Cancelled(), CFG)
+        backend.scheduler.submit(scope(turn("x", 1, [1]*33, h=16), h=16), 0)
+        f, = backend.scheduler.dispatch(0)
+        with self.assertRaisesRegex(RuntimeError, "P dependency cancelled"):
+            await backend.p_job(f)
+        self.assertTrue(backend.d_queue[0].empty())
+        self.assertFalse(backend.scheduler.active[f.replica])

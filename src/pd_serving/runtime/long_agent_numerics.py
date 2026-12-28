@@ -125,8 +125,10 @@ async def split_probe(model, *, report):
             raise RuntimeError("G1 must use one source and one destination only")
         try:
             await device.reserve(f)
-            first, = await prefill_layers(f, device)
-            (slot, out, inbound), = await device.destination(f)
+            await prefill_layers(f, device)
+            member, = f.members
+            slot, out, inbound = await device.destination(member)
+            sched.finish_output(member)
         finally:
             sched.finish(f)
         events = []
@@ -134,7 +136,7 @@ async def split_probe(model, *, report):
             if rid != t.request_id:
                 raise RuntimeError("G1 wrong terminal or token request")
             events.append(event)
-        await d.admit(Arrived(rd, slot, first, 0, f.forward_id, out, inbound), emit)
+        await d.admit(Arrived(rd, slot, 0, f.forward_id, out, inbound), emit)
         while d.live:
             await d.step(emit)
         done = events.pop()
@@ -142,7 +144,9 @@ async def split_probe(model, *, report):
                 or done.p_to_d_bytes != (len(t.token_ids)-h)*g.kv_bytes_per_token
                 or done.d_to_p_bytes != h*g.kv_bytes_per_token):
             raise RuntimeError("G1 incomplete token stream or wrong KV transfer")
-        actual = [event.token_id for event in events if isinstance(event, Token)]
+        if any(not isinstance(event, Token) or event.ordinal != i for i, event in enumerate(events)):
+            raise RuntimeError("G1 missing or reordered output token")
+        actual = [event.token_id for event in events]
         expected = []
         for token in actual:
             gold = await oracle((*t.token_ids, *expected))
@@ -162,7 +166,9 @@ async def split_probe(model, *, report):
             await run(call(i, 0, size), 0, False)
         await run(call(5, 0, 19), 0, True)
         await run(call(5, 1, 103, h=16), 16, False)
-        p = [r for r in trace if r["event"] == "p_forward" and sum(r["new_tokens"]) >= 100]
+        await run(call(6, 0, 33, budget=1), 0, False)
+        p = [r for r in trace if r["event"] == "p_forward"
+             and len(r["members"]) == 1 and sum(r["new_tokens"]) >= 100]
         migration = [r for r in trace if r["event"] == "group_ready_on_destination"
                      and r["payload_bytes"] >= 1048576 and r["ready_ns"] > r["started_ns"]]
         if not p or not migration:

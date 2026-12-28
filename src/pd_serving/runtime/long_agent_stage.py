@@ -5,6 +5,7 @@ import asyncio
 from dataclasses import asdict
 import hashlib
 import json
+import math
 from pathlib import Path
 import time
 
@@ -51,6 +52,25 @@ def preflight(a):
                                           "kv_bytes_per_token": model.kv_bytes_per_token})
 
 
+def validated_calibration(calibration, worker, source, g):
+    from .long_agent_numerics import planning_options
+
+    # Both versions may share one allocation and identical model dimensions.
+    # Neither is sufficient to identify the actual split/transport calibration.
+    if (not source or calibration.get("task_id") != worker["task_id"]
+            or calibration.get("snapshot") != source or calibration.get("mode") != VERSION_MODE
+            or calibration.get("transport") != "pinned_host_two_leg"):
+        raise RuntimeError("foreign split calibration")
+    options = calibration["options"]
+    bw, slope = options["bandwidth_bytes_per_second"], options["linear_coeff"]
+    if not all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in (bw, slope)):
+        raise RuntimeError("invalid split calibration")
+    expected = planning_options(g, bandwidth=bw, launch_seconds=0, layer_seconds_per_linear_token=slope)
+    if options != expected:
+        raise RuntimeError("split calibration geometry or model mismatch")
+    return expected
+
+
 async def measured(a, output, report, worker):
     from ..impl.long_agent_npu import AscendDeviceOps
     from .long_agent_backend import PipePDLongBackend
@@ -61,11 +81,7 @@ async def measured(a, output, report, worker):
     build_seconds = time.monotonic()-build_started
     g = device.g
     calibration = json.loads(a.calibration.read_text(encoding="utf-8"))
-    if calibration.get("task_id") != worker["task_id"]:
-        raise RuntimeError("calibration did not come from this allocation")
-    options = calibration["options"]
-    if (options["num_layers"], options["d_model"], options["num_kv_heads"]) != (g.layers, g.hidden, g.kv_heads):
-        raise RuntimeError("calibration geometry mismatch")
+    options = validated_calibration(calibration, worker, a.source, g)
     if a.phase == "sample":
         workload = load_frozen(a.dataset/"sample.jsonl", sample=True)
     else:
@@ -122,6 +138,8 @@ def main():
         return
     if not a.allocation_run_id or not a.run_id:
         p.error("allocated phases require task marker and run ID")
+    if a.phase == "split" and not a.source:
+        p.error("split calibration requires a source SHA")
     if a.phase not in {"operator", "split"} and not (a.calibration and a.source):
         p.error("eight-card stages require measured calibration and source SHA")
     if a.phase == "formal" and not a.formal_gate:
@@ -144,7 +162,9 @@ def main():
         elif a.phase == "split":
             from .long_agent_numerics import split_probe
             measured_config = asyncio.run(split_probe(a.model, report=report))
-            write_json(a.output/"calibration.json", {"task_id": worker["task_id"], "options": measured_config})
+            write_json(a.output/"calibration.json", {"task_id": worker["task_id"], "snapshot": a.source,
+                                                     "mode": VERSION_MODE, "transport": "pinned_host_two_leg",
+                                                     "options": measured_config})
         else:
             asyncio.run(measured(a, a.output, report, worker))
     write_json(a.output/"stage-exit.json", {"status":"passed", "phase":a.phase,

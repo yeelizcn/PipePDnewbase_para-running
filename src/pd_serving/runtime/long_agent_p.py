@@ -1,7 +1,7 @@
 """PipePD P-side scheduling and per-layer execution contract for long replay.
 
 Reuses the versioned SJF queues and grouping solver; vendor operations are
-injected, not inferred from RPC duration. CPU tests exercise only this layer.
+injected, not inferred from RPC duration.
 """
 
 import asyncio
@@ -9,11 +9,14 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from enum import StrEnum
 import math
+from types import SimpleNamespace
 
-from ..scheduler import QueueScheduler, Request, RequestKind, _allocate_gpus
+from ..scheduler import CostModel, QueueScheduler, Request, RequestKind, _allocate_gpus
 from .dispatch_v4 import take
 from .layer_planner import group_task_layers
+from ..input.long_agent import DEVICES_D, PAGE
 from .long_agent import Round
+from .prediction import predict
 
 
 class Mode(StrEnum):
@@ -25,6 +28,10 @@ class Mode(StrEnum):
 VERSION_MODE = Mode.INDEPENDENT
 MAX_P = 4
 MAX_NEW = 16384
+# As in v4 admission, draining outputs count against transfer capacity, not
+# compute streams. The closed-loop driver separately caps live sessions.
+MAX_OUTPUTS = 16
+MAX_EXPORTS = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +47,7 @@ class Forward:
     replica: int
     stream: int
     members: tuple[Candidate, ...]
+    prediction: dict | None = None
 
 
 class PrefillScheduler:
@@ -48,7 +56,19 @@ class PrefillScheduler:
     def __init__(self, calibration, *, replicas=4, starvation_seconds=1.0):
         if replicas < 2:
             raise ValueError("two queue classes require at least two replicas")
-        self.calibration = dict(calibration)
+        self.calibration = g = dict(calibration)
+        if g["bytes_per_element"] != 2 or g["tensor_parallel_size"] != 1:
+            raise ValueError("long-agent prediction requires BF16 and TP=1")
+        # Only use the current NPU calibration. No CUDA bins, link profiles
+        # or concurrency correction have been measured by the split probe.
+        self.cost = CostModel(g["d_model"], g["d_ff"], g["projection_coeff"], g["linear_coeff"],
+                              g["attention_coeff"], g["history_coeff"], g["num_layers"],
+                              g.get("layer_fixed_seconds", 0.0))
+        g.setdefault("max_group_bytes", 64*1024**2)
+        prediction = dict(concurrency_correction_enabled=False, batch_calibration_enabled=False,
+                          communication_calibration_enabled=False, allow_uncalibrated_fallback=True)
+        self.config = SimpleNamespace(model=g, tp=1, data=dict(grouping=g, prediction=prediction))
+        self.outputs = {}
         self.queues = {kind: QueueScheduler(starvation_seconds) for kind in RequestKind}
         self.pending = {}
         self.seen = set()
@@ -58,12 +78,14 @@ class PrefillScheduler:
 
     def submit(self, execution, now):
         t = execution.turn
-        if (t.request_id in self.seen or execution.h_used % 16
+        if (t.request_id in self.seen or execution.h_used % PAGE
                 or not 0 <= execution.h_used <= t.h_ref or execution.h_used >= len(t.token_ids)):
             raise ValueError("duplicate id or invalid history length")
         request = Request(t.request_id, RequestKind(t.kind), len(t.token_ids)-execution.h_used,
                           execution.h_used, arrival_time=now, session_id=t.session_id,
                           turn_index=t.turn_index, max_output_tokens=t.budget)
+        if request.new_tokens > MAX_NEW:
+            raise ValueError("request exceeds P token budget")
         plan = self.plan(request, defer_grouping=True)
         if not math.isfinite(plan.compute_total_seconds) or plan.compute_total_seconds <= 0:
             raise ValueError("positive finite calibrated compute estimate required")
@@ -101,6 +123,11 @@ class PrefillScheduler:
             queue = self.queues[role]
             used = sum(m.request.new_tokens for f in live.values() for m in f.members)
             while len(queue) and used < MAX_NEW:
+                count = min(MAX_P, MAX_OUTPUTS - len(self.outputs))
+                if role == RequestKind.REPREFILL:
+                    count = min(count, MAX_EXPORTS - sum(self.outputs.values()))
+                if count <= 0:
+                    break
                 if VERSION_MODE == Mode.INDEPENDENT:
                     if len(live) == MAX_P:
                         break
@@ -109,21 +136,30 @@ class PrefillScheduler:
                 else:
                     if live:
                         break
-                    batch = take(queue, now, MAX_P, MAX_NEW)
+                    batch = take(queue, now, count, MAX_NEW)
                 if not batch:
                     break
-                members = []
-                for req in batch:
-                    candidate = self.pending.pop(req.request_id)
-                    plan = self.plan(req, precomputed_compute_seconds=req.layer_plan.layer_compute_seconds)
-                    members.append(replace(candidate, request=replace(req, layer_plan=plan)))
+                # Exactly the same post-take prediction as dispatch_v4.launch.
+                # Do not feed the shared batch time back into SJF or role demand.
+                candidates = [self.pending.pop(req.request_id) for req in batch]
+                finalized = [replace(req, layer_plan=self.plan(
+                    req, precomputed_compute_seconds=req.layer_plan.layer_compute_seconds))
+                    for req in batch]
+                routes = [f"P{replica}:D{DEVICES_D + m.execution.d_replica}" for m in candidates]
+                concurrency = len(batch) if VERSION_MODE == Mode.BATCHED else len(live) + 1
+                requests, info = predict(finalized, self.config, self.cost, concurrency, routes)
+                members = tuple(replace(m, request=req) for m, req in zip(candidates, requests, strict=True))
+                self.outputs.update((req.request_id, bool(req.history_tokens)) for req in requests)
                 stream = next(i for i in range(MAX_P) if i not in live)
                 self.serial += 1
-                forward = Forward(f"p{replica}-f{self.serial}", replica, stream, tuple(members))
+                forward = Forward(f"p{replica}-f{self.serial}", replica, stream, members, info)
                 live[stream] = forward
                 selected.append(forward)
                 used += sum(m.request.new_tokens for m in members)
         return tuple(selected)
+
+    def finish_output(self, member):
+        del self.outputs[member.request.request_id]
 
     def finish(self, forward):
         live = self.active[forward.replica]
@@ -132,13 +168,13 @@ class PrefillScheduler:
         del live[forward.stream]
 
 
-async def prefill_layers(forward, ops):
+async def prefill_layers(forward, ops, *, compute_done=None, member_ready=None):
     """Execute one native scheduling unit using strictly scoped async tickets.
 
     ops contract: import_history resolves only when P may read the indicated
-    D version; layer returns the produced KV plus write tickets, each resolving
-    only when the layer's KV is readable. send_delta consumes only those
-    layers after their write tickets and resolves on D destination visibility.
+    D version; layer returns the produced KV and one shared write fence.
+    send_delta resolves on D destination visibility. finish_prefill fences
+    computation only; each member joins its own sends before admission.
     Any backend-owned device resources remain held by the enclosing lease if
     an error occurs; a task-process supervisor must drain/fence before freeing.
     """
@@ -153,12 +189,31 @@ async def prefill_layers(forward, ops):
     async with asyncio.TaskGroup() as group:
         histories = {}
         staged = {m.request.request_id: {} for m in members}
-        for m in members:
-            rid = m.request.request_id
-            for segment in m.request.layer_plan.d_to_p:
+        sends = {rid: [] for rid in staged}
+        completed = set()
+
+        def prefetch(m, index):
+            # Match forward_pool: prime one group per member, then schedule
+            # the next only when the current group's first layer consumes it.
+            segments = m.request.layer_plan.d_to_p
+            if index < len(segments):
+                segment = segments[index]
                 load = group.create_task(ops.import_history(forward, m, segment))
                 for layer in range(segment.start, segment.end):
-                    histories[rid, layer] = (load, layer-segment.start, segment.end-segment.start)
+                    histories[m.request.request_id, layer] = (load, index, segment)
+
+        for m in members:
+            prefetch(m, 0)
+
+        async def drain(m):
+            rid = m.request.request_id
+            for send in sends[rid]:
+                await send
+            if staged[rid] or len(sends[rid]) != len(m.request.layer_plan.p_to_d):
+                raise RuntimeError("undrained KV dependency")
+            if member_ready is not None:
+                await member_ready(m)
+            completed.add(rid)
 
         async def publish(m, segment):
             rid = m.request.request_id
@@ -181,32 +236,37 @@ async def prefill_layers(forward, ops):
                         raise RuntimeError("missing history layer dependency")
                     inputs.append(None)
                 else:
-                    load, i, expected = entry
+                    load, index, segment = entry
                     # Smoke only: withhold the real history from this layer's
                     # consumer, not the transfer lane or the entire replica.
                     if probe is not None:
                         await probe.delay_delivery(forward, layer)
                     historical = await asyncio.shield(load)
-                    if len(historical) != expected:
+                    if len(historical) != segment.end - segment.start:
                         raise RuntimeError("incomplete D-to-P history group")
-                    inputs.append(historical[i])
+                    if layer == segment.start:
+                        prefetch(m, index+1)
+                    inputs.append(historical[layer-segment.start])
             # One call per layer, with the real member list. No per-member
             # fallback is allowed to masquerade as the 4.2 packed forward.
-            state, writes = await ops.layer(forward, layer, state, tuple(inputs))
+            state, writes, fence = await ops.layer(forward, layer, state, tuple(inputs))
             if len(writes) != len(members):
                 raise RuntimeError("KV writes disagree with forward membership")
-            for m, (kv, write_awaitable) in zip(members, writes, strict=True):
+            ready = group.create_task(fence())
+            for m, kv in zip(members, writes, strict=True):
                 rid = m.request.request_id
-                async def wait_ready(ready):
-                    await ready
-                ready = group.create_task(wait_ready(write_awaitable))
                 staged[rid][layer] = (kv, ready)
                 for segment in m.request.layer_plan.p_to_d:
                     if segment.end == layer + 1:
-                        group.create_task(publish(m, segment))
-        first = await ops.finish_prefill(forward, state)
-        if len(first) != len(members):
-            raise RuntimeError("first-token outputs disagree with forward membership")
-    if any(staged.values()) or histories:
-        raise RuntimeError("undrained KV dependency")
-    return first
+                        sends[rid].append(group.create_task(publish(m, segment)))
+        if histories:
+            raise RuntimeError("undrained history dependency")
+        await ops.finish_prefill(forward, state)
+        del state  # Do not retain the full hidden batch while sends drain.
+        if compute_done is not None:
+            compute_done()
+        for m in members:
+            group.create_task(drain(m))
+    # TaskGroup does not propagate a child's standalone CancelledError.
+    if len(completed) != len(members):
+        raise RuntimeError("cancelled or missing destination")

@@ -87,22 +87,35 @@ class PipePDLongBackend:
                 self.group.create_task(self.p_job(forward))
 
     async def p_job(self, forward):
+        released = False
+
+        def compute_done():
+            nonlocal released
+            self.scheduler.finish(forward)
+            released = True
+            self.p_signal.set()
+
+        async def member_ready(member):
+            binding, sent, fetched = await self.ops.destination(member)
+            self.scheduler.finish_output(member)
+            self.p_signal.set()
+            self.d_queue[member.execution.d_replica].put_nowait(Arrived(
+                member.execution, binding, forward.replica, forward.forward_id, sent, fetched))
+
         try:
             await self.ops.reserve(forward)
-            first = await prefill_layers(forward, self.ops)
-            ready = await self.ops.destination(forward)
-            if len(ready) != len(forward.members):
-                raise RuntimeError("incomplete destination receipt")
-            if len(first) != len(ready):
-                raise RuntimeError("first tokens disagree with destination receipt")
-            for token_id, member, proof in zip(first, forward.members, ready, strict=True):
-                binding, sent_bytes, fetched_bytes = proof
-                self.d_queue[member.execution.d_replica].put_nowait(Arrived(
-                    member.execution, binding, token_id, forward.replica, forward.forward_id,
-                    sent_bytes, fetched_bytes))
+            await prefill_layers(forward, self.ops, compute_done=compute_done, member_ready=member_ready)
+        except asyncio.CancelledError as exc:
+            # A self-cancelled import is not a supervisor cancellation. Letting
+            # it silently retire this job would strand the waiting client.
+            if not asyncio.current_task().cancelling():
+                raise RuntimeError("P dependency cancelled unexpectedly") from exc
+            raise
         finally:
-            self.scheduler.finish(forward)
-            self.p_signal.set()
+            # Never drop a new lease on this stream when an older send fails.
+            # Failed migrations stay owned until the run's device drain.
+            if not released:
+                self.scheduler.finish(forward)
 
     async def d_loop(self, d):
         queue, decoder = self.d_queue[d], self.decode[d]
@@ -112,7 +125,9 @@ class PipePDLongBackend:
                 if item is _STOP:
                     return
                 await decoder.admit(item, self.emit)
-            while not queue.empty():
+            # Admissions now compute a prompt tail. New arrivals during this
+            # snapshot must not indefinitely postpone incumbent decode steps.
+            for _ in range(queue.qsize()):
                 item = queue.get_nowait()
                 if item is _STOP:
                     if decoder.live:
